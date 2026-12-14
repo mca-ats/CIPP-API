@@ -8,15 +8,16 @@ function Remove-CIPPMailboxRule {
         $Headers,
         $RuleId,
         $RuleName,
+        $MailboxObjectId,
         [switch]$RemoveAllRules
     )
 
     if ($RemoveAllRules.IsPresent -eq $true) {
         # Delete all rules
         try {
-            Write-Host "Checking rules for $Username"
+            Write-Information "Checking rules for $Username"
             $Rules = New-ExoRequest -tenantid $TenantFilter -cmdlet 'Get-InboxRule' -cmdParams @{Mailbox = $Username; IncludeHidden = $true } | Where-Object { $_.Name -ne 'Junk E-Mail Rule' -and $_.Name -notlike 'Microsoft.Exchange.OOF.*' }
-            Write-Host "$($Rules.count) rules found"
+            Write-Information "$($Rules.count) rules found"
             if ($null -eq $Rules) {
                 $Message = "No rules found for $($Username) to delete"
                 Write-LogMessage -headers $Headers -API $APIName -message $Message -Sev 'Info' -tenant $TenantFilter
@@ -38,9 +39,15 @@ function Remove-CIPPMailboxRule {
     } else {
         # Only delete 1 rule
         try {
-            $null = New-ExoRequest -tenantid $TenantFilter -cmdlet 'Remove-InboxRule' -Anchor $Username -cmdParams @{Identity = $RuleId }
-            $Message = "Successfully deleted mailbox rule $($RuleName) for $($Username)"
-            Write-LogMessage -headers $Headers -API $APIName -message "Deleted mailbox rule $($RuleName) for $($Username)" -Sev 'Info' -tenant $TenantFilter
+            try {
+                $null = New-ExoRequest -tenantid $TenantFilter -cmdlet 'Remove-InboxRule' -Anchor $Username -cmdParams @{Identity = $RuleId }
+                $Message = "Successfully deleted mailbox rule $($RuleName) for $($Username)"
+                Write-LogMessage -headers $Headers -API $APIName -message "Deleted mailbox rule $($RuleName) for $($Username)" -Sev 'Info' -tenant $TenantFilter
+            } catch {
+                $null = New-ExoRequest -tenantid $TenantFilter -cmdlet 'Remove-InboxRule' -Anchor $MailboxObjectId -cmdParams @{Identity = $RuleId }
+                $Message = "Successfully deleted mailbox rule $($RuleName) for $($Username)"
+                Write-LogMessage -headers $Headers -API $APIName -message "Deleted mailbox rule $($RuleName) for $($Username)" -Sev 'Info' -tenant $TenantFilter
+            }
 
             # Remove from cache if it exists
             try {

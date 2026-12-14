@@ -20,33 +20,20 @@ function Get-CIPPAccessRole {
 
     $Headers = $Request.Headers ?? $Headers
 
-    $CacheAccessUserRoleTable = Get-CIPPTable -tablename 'cacheAccessUserRoles'
+    $User = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($Headers.'x-ms-client-principal')) | ConvertFrom-Json
 
-    $SwaCreds = ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($Headers.'x-ms-client-principal')) | ConvertFrom-Json)
-    $SwaRoles = $SwaCreds.userRoles
-    $Username = $SwaCreds.userDetails
-
-    $CachedRoles = Get-CIPPAzDataTableEntity @CacheAccessUserRoleTable -Filter "PartitionKey eq 'AccessUser' and RowKey eq '$Username'" | Select-Object -ExpandProperty Role | ConvertFrom-Json
-
-    Write-Information "SWA Roles: $($SwaRoles -join ', ')"
-    Write-Information "Cached Roles: $($CachedRoles -join ', ')"
-
-    # Combine SWA roles and cached roles into a single deduplicated list
-    $AllRoles = [System.Collections.Generic.List[string]]::new()
-
-    foreach ($Role in $SwaRoles) {
-        if (-not $AllRoles.Contains($Role)) {
-            $AllRoles.Add($Role)
-        }
+    if (($User.userRoles | Measure-Object).Count -eq 2 -and $User.userRoles -contains 'authenticated' -and $User.userRoles -contains 'anonymous') {
+        $User = Test-CIPPAccessUserRole -User $User
     }
-    foreach ($Role in $CachedRoles) {
-        if (-not $AllRoles.Contains($Role)) {
-            $AllRoles.Add($Role)
-        }
-    }
-    $CombinedRoles = $AllRoles | Select-Object -Unique
+    $Roles = $User.userRoles | Select-Object -Unique
 
-    # For debugging
-    Write-Information "Combined Roles: $($CombinedRoles -join ', ')"
-    return $CombinedRoles
+    # Apply role impersonation here so every secondary authorization or visibility check
+    # that resolves roles through this function (API client grants, Sherweb, alerts,
+    # domain health, ...) sees the impersonated role, consistent with Test-CIPPAccess.
+    if (![string]::IsNullOrWhiteSpace($Headers.'x-cipp-impersonate-role') -and $Roles -contains 'superadmin') {
+        $Impersonation = Resolve-CippImpersonation -User $User -Request ([pscustomobject]@{ Headers = $Headers })
+        return @($Impersonation.User.userRoles)
+    }
+
+    return $Roles
 }

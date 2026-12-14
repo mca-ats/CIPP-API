@@ -52,13 +52,18 @@ function Invoke-CIPPStandardRetentionCompliancePolicyTemplate {
 
     if ($Settings.remediate -eq $true) {
         foreach ($Template in @($Templates)) {
-            $null = Set-CIPPRetentionCompliancePolicy -TenantFilter $Tenant -Template $Template -APIName 'Standards'
+            try {
+                $null = Set-CIPPRetentionCompliancePolicy -TenantFilter $Tenant -Template $Template -APIName 'Standards'
+            } catch {
+                Write-Information $_.Exception.Message
+            }
         }
     }
 
-    $ExistingPolicyNames = try {
-        @(New-ExoRequest -tenantid $Tenant -cmdlet 'Get-RetentionCompliancePolicy' -Compliance -AsApp | Select-Object -ExpandProperty Name)
-    } catch { @() }
+    $ExistingPolicyNames = @(
+        New-ExoRequest -tenantid $Tenant -cmdlet 'Get-RetentionCompliancePolicy' -Compliance -AsApp -ErrorAction Stop | Select-Object -ExpandProperty Name
+        New-ExoRequest -tenantid $Tenant -cmdlet 'Get-RetentionCompliancePolicy' -cmdParams @{ TeamsPolicyOnly = $true } -Compliance -AsApp -ErrorAction Stop | Select-Object -ExpandProperty Name
+    )
 
     $MissingPolicies = @(foreach ($Template in @($Templates)) {
             $TemplateName = $Template.Name ?? $Template.name
@@ -80,6 +85,5 @@ function Invoke-CIPPStandardRetentionCompliancePolicyTemplate {
         $ExpectedValue = @{ MissingPolicies = @() }
 
         Set-CIPPStandardsCompareField -FieldName 'standards.RetentionCompliancePolicyTemplate' -CurrentValue $CurrentValue -ExpectedValue $ExpectedValue -TenantFilter $Tenant
-        Add-CIPPBPAField -FieldName 'RetentionCompliancePolicyTemplate' -FieldValue ($MissingPolicies.Count -eq 0) -StoreAs bool -Tenant $Tenant
     }
 }

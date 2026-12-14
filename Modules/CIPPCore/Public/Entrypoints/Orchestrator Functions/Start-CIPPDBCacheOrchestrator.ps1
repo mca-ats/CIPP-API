@@ -16,8 +16,8 @@ function Start-CIPPDBCacheOrchestrator {
 
     try {
         Write-LogMessage -API 'CIPPDBCache' -message 'Starting database cache orchestration' -sev Info
-        Write-Host 'Starting database cache orchestration'
-        $TenantList = Get-Tenants | Where-Object { $_.defaultDomainName -ne $null }
+        Write-Information 'Starting database cache orchestration'
+        $TenantList = Get-Tenants | Where-Object { $null -ne $_.defaultDomainName }
 
         if ($TenantList.Count -eq 0) {
             Write-LogMessage -API 'CIPPDBCache' -message 'No tenants found for cache collection' -sev Warning
@@ -36,20 +36,26 @@ function Start-CIPPDBCacheOrchestrator {
             }
         }
 
-        Write-Host "Created queue $($Queue.RowKey) for database cache collection of $($TenantList.Count) tenants"
+        Write-Information "Created queue $($Queue.RowKey) for database cache collection of $($TenantList.Count) tenants"
 
         # Phase 2 via PostExecution: Aggregate all task lists and start flat execution orchestrator
         $InputObject = [PSCustomObject]@{
             Batch            = @($Batch)
             OrchestratorName = 'CIPPDBCacheOrchestrator'
+            AllowCollision   = $false
+            Priority         = 10
             SkipLog          = $false
             PostExecution    = @{
                 FunctionName = 'CIPPDBCacheApplyBatch'
             }
         }
 
-        Start-CIPPOrchestrator -InputObject $InputObject
+        $InstanceId = Start-CIPPOrchestrator -InputObject $InputObject
+        if ("$InstanceId" -like '*-Skipped') {
+            return [PSCustomObject]@{ InstanceId = $InstanceId; QueueId = $null; Skipped = $true; TenantCount = $TenantList.Count }
+        }
         Write-LogMessage -API 'CIPPDBCache' -message "Queued database cache collection for $($TenantList.Count) tenants" -sev Info
+        [PSCustomObject]@{ InstanceId = $InstanceId; QueueId = $Queue.RowKey; Skipped = $false; TenantCount = $TenantList.Count }
 
     } catch {
         Write-LogMessage -API 'CIPPDBCache' -message "Failed to start orchestration: $($_.Exception.Message)" -sev Error

@@ -1,4 +1,8 @@
 function Clear-CippDurables {
+    <#
+    .FUNCTIONALITY
+        Internal
+    #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param()
     # Collect info
@@ -14,6 +18,14 @@ function Clear-CippDurables {
     Remove-AzDataTable @HistoryTable
     Remove-AzDataTable @QueueTable
     Remove-AzDataTable @CippQueueTasks
+
+    # Drop these from the Get-CIPPTable cache so they get recreated on next use.
+    Unregister-CIPPTable -TableName @(
+        ('{0}Instances' -f $FunctionName)
+        ('{0}History' -f $FunctionName)
+        'CippQueue'
+        'CippQueueTasks'
+    )
 
     $Queues = Get-CIPPAzStorageQueue -Name ('{0}*' -f $FunctionName)
 

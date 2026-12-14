@@ -28,6 +28,8 @@ function Get-CIPPAlertIntunePolicyConflicts {
         IncludeApplications = $true
         AlertConflicts      = $true
         AlertErrors         = $true
+        MinFailedDevices    = 1
+        MinFailedPercentage = 0
     }
 
     if ($InputValue -is [hashtable] -or $InputValue -is [pscustomobject]) {
@@ -39,6 +41,9 @@ function Get-CIPPAlertIntunePolicyConflicts {
         $Config.IncludeApplications = if ($null -ne $InputValue.IncludeApplications) { [bool]$InputValue.IncludeApplications } else { $Config.IncludeApplications }
         $Config.AlertConflicts = if ($null -ne $InputValue.AlertConflicts) { [bool]$InputValue.AlertConflicts } else { $Config.AlertConflicts }
         $Config.AlertErrors = if ($null -ne $InputValue.AlertErrors) { [bool]$InputValue.AlertErrors } else { $Config.AlertErrors }
+        # An empty number field arrives as '' and keeps the default
+        if ($null -ne ($InputValue.MinFailedDevices -as [int]) -and "$($InputValue.MinFailedDevices)" -ne '') { $Config.MinFailedDevices = [int]$InputValue.MinFailedDevices }
+        if ($null -ne ($InputValue.MinFailedPercentage -as [double]) -and "$($InputValue.MinFailedPercentage)" -ne '') { $Config.MinFailedPercentage = [double]$InputValue.MinFailedPercentage }
     } elseif ($InputValue -is [bool]) {
         # Back-compat for boolean toggle used as Aggregate previously
         $Config.AlertEachIssue = -not [bool]$InputValue
@@ -49,79 +54,132 @@ function Get-CIPPAlertIntunePolicyConflicts {
     }
 
     $AlertableStatuses = @(
-        if ($Config.AlertErrors) { 'error'; 'failed' }
+        if ($Config.AlertErrors) { 'error' }
         if ($Config.AlertConflicts) { 'conflict' }
     )
 
-    if (-not $AlertableStatuses) {
+    if (-not $AlertableStatuses -and -not ($Config.IncludeApplications -and $Config.AlertErrors)) {
         return
     }
 
-    $HasLicense = Test-CIPPStandardLicense -StandardName 'IntunePolicyStatus' -TenantFilter $TenantFilter -Preset Intune
+    $HasLicense = Test-CIPPStandardLicense -StandardName 'IntunePolicyStatus' -TenantFilter $TenantFilter -Preset Intune -SkipLog
     if (-not $HasLicense) {
         return
     }
 
     $Issues = [System.Collections.Generic.List[object]]::new()
+    $ReadFailed = $false
 
-    if ($Config.IncludePolicies) {
-        try {
-            $ManagedDevices = New-GraphGetRequest -uri "https://graph.microsoft.com/beta/deviceManagement/managedDevices?`$select=id,deviceName,userPrincipalName&`$expand=deviceConfigurationStates(`$select=displayName,state,settingStates)" -tenantid $TenantFilter
+    if ($Config.IncludePolicies -and $AlertableStatuses) {
+        $PolicySources = @(
+            @{ Type = 'IntuneDeviceCompliancePolicies'; Kind = 'Compliance' }
+            @{ Type = 'IntuneDeviceConfigurations'; Kind = 'Configuration' }
+            # These families have no deviceStatuses; their device rows are cached from the configuration policy devices report
+            @{ Type = 'IntuneConfigurationPolicies'; Kind = 'Settings catalog'; Report = $true }
+            @{ Type = 'IntuneGroupPolicyConfigurations'; Kind = 'Administrative template'; Report = $true }
+            @{ Type = 'IntuneIntents'; Kind = 'Endpoint security'; Report = $true }
+        )
 
-            foreach ($Device in $ManagedDevices) {
-                $PolicyStates = $Device.deviceConfigurationStates | Where-Object { $_.state -and ($AlertableStatuses -contains $_.state) }
-                foreach ($State in $PolicyStates) {
-                    $Issues.Add([PSCustomObject]@{
-                            Message           = "Policy '$($State.displayName)' is $($State.state) on device '$($Device.deviceName)' for $($Device.userPrincipalName)."
-                            Tenant            = $TenantFilter
-                            Type              = 'Policy'
-                            PolicyName        = $State.displayName
-                            IssueStatus       = $State.state
-                            DeviceName        = $Device.deviceName
-                            UserPrincipalName = $Device.userPrincipalName
-                            DeviceId          = $Device.id
-                        })
+        foreach ($Source in $PolicySources) {
+            try {
+                $PolicyItems = Get-CIPPDbItem -TenantFilter $TenantFilter -Type $Source.Type | Where-Object { $_.RowKey -notlike '*-Count' }
+                foreach ($PolicyItem in $PolicyItems) {
+                    $Policy = try { $PolicyItem.Data | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+                    if (-not $Policy.id) { continue }
+
+                    # Settings catalog policies carry name instead of displayName
+                    $PolicyName = $Policy.displayName ?? $Policy.name
+                    # Endpoint security policies built on the settings catalog live in the same collection
+                    $Kind = if ($Policy.templateReference.templateFamily -like 'endpointSecurity*') { 'Endpoint security' } else { $Source.Kind }
+                    $StatusType = if ($Source.Report) { "IntuneConfigurationPolicyDevices_$($Policy.id)" } else { "$($Source.Type)_$($Policy.id)" }
+                    $StatusItems = Get-CIPPDbItem -TenantFilter $TenantFilter -Type $StatusType | Where-Object { $_.RowKey -notlike '*-Count' }
+                    foreach ($StatusItem in $StatusItems) {
+                        $State = try { $StatusItem.Data | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+                        $Status = if ($Source.Report) { $State.ReportStatus } else { $State.status }
+                        if (-not $Status -or ($AlertableStatuses -notcontains "$Status".ToLowerInvariant())) { continue }
+                        $DeviceName = if ($Source.Report) { $State.DeviceName } else { $State.deviceDisplayName }
+                        $UserPrincipalName = if ($Source.Report) { $State.UPN } else { $State.userPrincipalName }
+                        # Device-context rows have no user
+                        $ForUser = if ($UserPrincipalName) { " for $UserPrincipalName" }
+
+                        # UPN, not UserPrincipalName, so Id (policy + device + user) stays the lifecycle key:
+                        # keyed on the user, a user's second failing policy or device would be dropped as a duplicate
+                        $Issues.Add([PSCustomObject]@{
+                                Id          = "$($Policy.id)|$($State.id)"
+                                Message     = "$Kind policy '$PolicyName' is $Status on device '$DeviceName'$ForUser."
+                                Tenant      = $TenantFilter
+                                Type        = 'Policy'
+                                PolicyType  = $Kind
+                                PolicyName  = $PolicyName
+                                IssueStatus = $Status
+                                DeviceName  = $DeviceName
+                                UPN         = $UserPrincipalName
+                                DeviceId    = if ($Source.Report) { $State.IntuneDeviceId } else { $State.id }
+                            })
+                    }
                 }
+            } catch {
+                $ReadFailed = $true
+                $ErrorMessage = Get-CippException -Exception $_
+                Write-LogMessage -API 'Alerts' -tenant $TenantFilter -message "Failed to read cached $($Source.Kind) policy states: $($ErrorMessage.NormalizedError)" -sev Error -LogData $ErrorMessage
             }
-        } catch {
-            $ErrorMessage = Get-CippException -Exception $_
-            Write-LogMessage -API 'Alerts' -tenant $TenantFilter -message "Failed to query Intune policy states: $($ErrorMessage.NormalizedError)" -sev Error -LogData $ErrorMessage
         }
     }
 
-    if ($Config.IncludeApplications) {
+    if ($Config.IncludeApplications -and $Config.AlertErrors) {
         try {
-            $Applications = New-GraphGetRequest -uri "https://graph.microsoft.com/beta/deviceAppManagement/mobileApps?`$select=id,displayName&`$expand=deviceStatuses(`$select=installState,deviceName,userPrincipalName,deviceId)" -tenantid $TenantFilter
+            $AppItems = Get-CIPPDbItem -TenantFilter $TenantFilter -Type 'IntuneAppInstallStatusAggregate' | Where-Object { $_.RowKey -notlike '*-Count' }
+            # No host means no link; the finding is still reported
+            $CIPPHost = try { Get-CIPPHostname } catch { $null }
+            foreach ($AppItem in $AppItems) {
+                $App = try { $AppItem.Data | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+                $FailedDevices = [int]$App.failedDeviceCount
+                if (-not $App -or $FailedDevices -le 0 -or $FailedDevices -lt $Config.MinFailedDevices -or [double]$App.failedDevicePercentage -lt $Config.MinFailedPercentage) { continue }
 
-            foreach ($App in $Applications) {
-                $BadStatuses = $App.deviceStatuses | Where-Object {
-                    $_.installState -and ($AlertableStatuses -contains $_.installState.ToLowerInvariant())
+                # Separate app objects can share a name; the version tells them apart
+                $Version = if ($App.appVersion) { " version $($App.appVersion)" }
+                $Devices = @(foreach ($Device in @($App.failedDevices)[0..4]) {
+                        if (-not $Device.deviceName) { continue }
+                        $DeviceError = @($Device.errorText, $Device.errorCode).Where({ $_ }) -join ' '
+                        if ($DeviceError) { "$($Device.deviceName) ($DeviceError)" } else { $Device.deviceName }
+                    })
+                $DeviceText = if ($Devices) {
+                    $More = if ($FailedDevices -gt $Devices.Count) { " and $($FailedDevices - $Devices.Count) more" }
+                    ": $($Devices -join ', ')$More"
                 }
 
-                foreach ($Status in $BadStatuses) {
-                    $Issues.Add([PSCustomObject]@{
-                            Message           = "App '$($App.displayName)' install is $($Status.installState) on device '$($Status.deviceName)' for $($Status.userPrincipalName)."
-                            Tenant            = $TenantFilter
-                            Type              = 'Application'
-                            AppName           = $App.displayName
-                            IssueStatus       = $Status.installState
-                            DeviceName        = $Status.deviceName
-                            UserPrincipalName = $Status.userPrincipalName
-                            DeviceId          = $Status.deviceId
-                        })
-                }
+                # Id is the app id, so a changing count or percentage stays the same alert
+                $Issues.Add([PSCustomObject]@{
+                        Id                = $App.id
+                        Message           = "App '$($App.displayName)'$Version failed to install on $($App.failedDeviceCount) device(s) ($($App.failedDevicePercentage)%)$DeviceText."
+                        Tenant            = $TenantFilter
+                        Type              = 'Application'
+                        AppName           = $App.displayName
+                        AppVersion        = $App.appVersion
+                        AppId             = $App.id
+                        AppDetailUrl      = if ($CIPPHost) { "https://$CIPPHost/endpoint/applications/list/app/install-failures?appId=$($App.id)&tenantFilter=$TenantFilter" }
+                        IssueStatus       = 'failed'
+                        FailedDeviceCount = [int]$App.failedDeviceCount
+                        FailedUserCount   = [int]$App.failedUserCount
+                        FailedPercentage  = $App.failedDevicePercentage
+                        Platform          = $App.platform
+                    })
             }
         } catch {
+            $ReadFailed = $true
             $ErrorMessage = Get-CippException -Exception $_
-            Write-LogMessage -API 'Alerts' -tenant $TenantFilter -message "Failed to query Intune application states: $($ErrorMessage.NormalizedError)" -sev Error -LogData $ErrorMessage
+            Write-LogMessage -API 'Alerts' -tenant $TenantFilter -message "Failed to read cached Intune app install status: $($ErrorMessage.NormalizedError)" -sev Error -LogData $ErrorMessage
         }
     }
 
-    if (-not $Issues) {
+    # A failed cache read means the picture is incomplete: "could not check" is not "clear".
+    if ($ReadFailed) {
         return
     }
 
-    if (-not $Config.AlertEachIssue) {
+    if (-not $Issues) {
+        $AlertData = $null
+    } elseif (-not $Config.AlertEachIssue) {
         $PolicyCount = ($Issues | Where-Object { $_.Type -eq 'Policy' }).Count
         $AppCount = ($Issues | Where-Object { $_.Type -eq 'Application' }).Count
 
@@ -136,7 +194,5 @@ function Get-CIPPAlertIntunePolicyConflicts {
         $AlertData = $Issues
     }
 
-    if ($AlertData) {
-        Write-AlertTrace -cmdletName $MyInvocation.MyCommand -tenantFilter $TenantFilter -data $AlertData
-    }
+    Write-AlertTrace -cmdletName $MyInvocation.MyCommand -tenantFilter $TenantFilter -data $AlertData
 }

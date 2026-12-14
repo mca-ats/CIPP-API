@@ -14,40 +14,29 @@ function Invoke-ListUserSettings {
     $Username = ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($Headers.'x-ms-client-principal')) | ConvertFrom-Json).userDetails
 
     try {
-        $Table = Get-CippTable -tablename 'UserSettings'
-        $UserSettings = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'UserSettings' and RowKey eq 'allUsers'"
-        if (!$UserSettings) { $UserSettings = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'UserSettings' and RowKey eq '$Username'" }
+        $Resolved = Get-CIPPUserSettings -Username $Username
+        $UserSettings = $Resolved.Settings
 
-        try {
-            $UserSettings = $UserSettings.JSON | ConvertFrom-Json -Depth 10 -ErrorAction SilentlyContinue
-        } catch {
-            Write-Warning "Failed to convert UserSettings JSON: $($_.Exception.Message)"
-        }
-
-        if (!$UserSettings) {
+        if (@($UserSettings.PSObject.Properties).Count -eq 0) {
             $UserSettings = [pscustomobject]@{
-                direction      = 'ltr'
-                paletteMode    = 'light'
-                currentTheme   = @{ value = 'light'; label = 'light' }
-                pinNav         = $true
-                showDevtools   = $false
-                customBranding = @{
-                    colour = '#F77F00'
-                    logo   = $null
-                }
+                direction    = 'ltr'
+                paletteMode  = 'light'
+                currentTheme = @{ value = 'light'; label = 'light' }
+                pinNav       = $true
+                showDevtools = $false
             }
         }
 
-        try {
-            $UserSpecificSettings = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'UserSettings' and RowKey eq '$Username'"
-            $UserSpecificSettings = $UserSpecificSettings.JSON | ConvertFrom-Json -Depth 10 -ErrorAction SilentlyContinue
-        } catch {
-            Write-Warning "Failed to convert UserSpecificSettings JSON: $($_.Exception.Message)"
-        }
+        $UserSettings | Add-Member -NotePropertyMembers @{
+            offboardingDefaultsSource = $Resolved.OffboardingDefaultsSource
+            orgDefaults               = $Resolved.OrgDefaults
+            enforcedSettings          = @($Resolved.Enforced)
+        } -Force
 
         # Get user bookmarks
+        $Table = Get-CippTable -tablename 'UserSettings'
         try {
-            $UserBookmarks = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'UserBookmarks' and RowKey eq '$Username'"
+            $UserBookmarks = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'UserBookmarks' and RowKey eq '$(ConvertTo-CIPPODataFilterValue -Value $Username)'"
             $UserBookmarks = $UserBookmarks.JSON | ConvertFrom-Json -Depth 10 -ErrorAction SilentlyContinue
             if ($UserBookmarks -and $UserBookmarks -isnot [System.Array]) {
                 $UserBookmarks = @($UserBookmarks)
@@ -56,28 +45,36 @@ function Invoke-ListUserSettings {
             Write-Warning "Failed to convert UserBookmarks JSON: $($_.Exception.Message)"
         }
 
-        #Get branding settings
-        if ($UserSettings) {
-            $brandingTable = Get-CippTable -tablename 'Config'
-            $BrandingSettings = Get-CIPPAzDataTableEntity @brandingTable -Filter "PartitionKey eq 'BrandingSettings' and RowKey eq 'BrandingSettings'"
-            if ($BrandingSettings) {
-                $UserSettings | Add-Member -MemberType NoteProperty -Name 'customBranding' -Value $BrandingSettings -Force | Out-Null
-            }
-        }
-
-        if ($UserSpecificSettings) {
-            $UserSettings | Add-Member -MemberType NoteProperty -Name 'UserSpecificSettings' -Value $UserSpecificSettings -Force | Out-Null
-        }
+        # Branding is served by Invoke-ListBrandingSettings, not from here: it carries inline
+        # images and its migration writes, neither of which belong on every page load.
 
         if ($UserBookmarks) {
             $UserSettings | Add-Member -MemberType NoteProperty -Name 'UserBookmarks' -Value $UserBookmarks -Force | Out-Null
         }
 
+        # Organisation bookmark groups assigned to everyone or to one of the caller's roles
+        $OrgBookmarks = [System.Collections.Generic.List[object]]::new()
+        try {
+            $OrgRow = Get-CIPPAzDataTableEntity @Table -Filter "PartitionKey eq 'OrgBookmarks' and RowKey eq 'groups'"
+            if ($OrgRow.JSON) {
+                $CallerRoles = @(Get-CIPPAccessRole -Request $Request)
+                foreach ($Group in @($OrgRow.JSON | ConvertFrom-Json -Depth 10)) {
+                    $GroupRoles = @($Group.roles)
+                    if ($GroupRoles.Count -eq 0 -or $GroupRoles.Where({ $_ -in $CallerRoles }).Count -gt 0) {
+                        $OrgBookmarks.Add([pscustomobject]@{ name = $Group.name; bookmarks = @($Group.bookmarks) })
+                    }
+                }
+            }
+        } catch {
+            Write-Warning "Failed to read organisation bookmarks: $($_.Exception.Message)"
+        }
+        $UserSettings | Add-Member -MemberType NoteProperty -Name 'OrgBookmarks' -Value $OrgBookmarks.ToArray() -Force
+
         $StatusCode = [HttpStatusCode]::OK
         $Results = $UserSettings
     } catch {
         $Results = "Function Error: $($_.Exception.Message)"
-        $StatusCode = [HttpStatusCode]::BadRequest
+        $StatusCode = [HttpStatusCode]::InternalServerError
     }
     return ([HttpResponseContext]@{
             StatusCode = $StatusCode

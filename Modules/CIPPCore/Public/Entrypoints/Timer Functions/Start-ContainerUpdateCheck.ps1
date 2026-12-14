@@ -4,18 +4,23 @@ function Start-ContainerUpdateCheck {
     Timer function to check for container image updates
     .DESCRIPTION
     Reads update settings from ContainerUpdateSettings table, checks if it's time to run based
-    on the configured interval and check time, queries GHCR for the latest image digest, and
-    optionally triggers a restart if auto-update is enabled.
+    on the configured interval and check time, then runs Invoke-CIPPContainerUpdateCheck.
+    .FUNCTIONALITY
+    Internal
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param()
 
     if ($PSCmdlet.ShouldProcess('Start-ContainerUpdateCheck', 'Check for container image updates')) {
-        $SettingsTable = Get-CippTable -tablename 'ContainerUpdateSettings'
-        $Settings = Get-CIPPAzDataTableEntity @SettingsTable -Filter "PartitionKey eq 'Settings' and RowKey eq 'UpdateConfig'" | Select-Object -First 1
+        # Reconcile the stored check result with the running build first — a restart may
+        # have applied a previously detected update, and this must clear the stale
+        # "update available" flag even when checks are disabled or not yet due. Sync also
+        # resolves defaults for never-saved fields (auto-restart on, hourly, 23:00), so
+        # only an explicitly saved interval of '0' disables checking.
+        $Settings = Sync-CippContainerUpdateState
 
-        if (-not $Settings -or $Settings.CheckInterval -eq '0' -or [string]::IsNullOrWhiteSpace($Settings.CheckInterval)) {
-            Write-Information 'Container update check: disabled or not configured'
+        if (-not $Settings -or $Settings.CheckInterval -eq '0') {
+            Write-Information 'Container update check: disabled'
             return
         }
 
@@ -83,107 +88,11 @@ function Start-ContainerUpdateCheck {
         Write-Information 'Container update check: running'
 
         try {
-            # Resolve ARM site details
-            $Subscription = Get-CIPPAzFunctionAppSubId
-            $SiteName = $env:WEBSITE_SITE_NAME
-            $RGName = $env:WEBSITE_RESOURCE_GROUP
-            if (-not $RGName) {
-                $Owner = $env:WEBSITE_OWNER_NAME
-                if ($Owner -match '^(?<SubscriptionId>[^+]+)\+(?<RGName>[^-]+(?:-[^-]+)*?)(?:-[^-]+webspace(?:-Linux)?)?$') {
-                    $RGName = $Matches.RGName
-                }
-            }
-
-            $ImageTag = $env:IMAGE_TAG ?? 'unknown'
-            $CurrentImage = $null
-
-            if ($Subscription -and $RGName -and $SiteName) {
-                $apiVersion = '2024-11-01'
-                $uri = "https://management.azure.com/subscriptions/$Subscription/resourceGroups/$RGName/providers/Microsoft.Web/sites/$SiteName/config/web?api-version=$apiVersion"
-                $webConfig = New-CIPPAzRestRequest -Uri $uri -Method GET
-                $linuxFxVersion = $webConfig.properties.linuxFxVersion
-                if ($linuxFxVersion) {
-                    $CurrentImage = $linuxFxVersion -replace '^DOCKER\|', ''
-                }
-            }
-
-            if (-not $CurrentImage) {
+            $Check = Invoke-CIPPContainerUpdateCheck -Settings $Settings -APIName 'ContainerUpdateCheck'
+            if ($Check.Status -eq 'NoImage') {
                 Write-LogMessage -API 'ContainerUpdateCheck' -message 'Could not determine current container image from ARM' -sev Warning
-                return
-            }
-
-            # Update checking only works with GHCR-hosted images
-            if ($CurrentImage -notmatch '^ghcr\.io/') {
-                Write-Information "Container update check: skipped — image '$CurrentImage' is not hosted on GHCR"
-                return
-            }
-
-            $CheckTag = if ($CurrentImage -match ':([^:]+)$') { $Matches[1] } else { $ImageTag }
-
-            # Parse image path for GHCR
-            $imagePath = $CurrentImage -replace '^ghcr\.io/', '' -replace ':.*$', ''
-            if (-not $imagePath) {
-                Write-LogMessage -API 'ContainerUpdateCheck' -message 'Could not parse image path from reference' -sev Warning
-                return
-            }
-
-            # Get anonymous GHCR token
-            $tokenUri = "https://ghcr.io/token?scope=repository:${imagePath}:pull"
-            $tokenResp = Invoke-RestMethod -Uri $tokenUri -Method GET -ErrorAction Stop
-            $token = $tokenResp.token
-
-            $digestHeaders = @{
-                Authorization = "Bearer $token"
-                Accept        = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json'
-            }
-
-            # Get remote digest for the configured channel tag
-            $manifestUri = "https://ghcr.io/v2/$imagePath/manifests/$CheckTag"
-            $resp = Invoke-WebRequest -Uri $manifestUri -Method HEAD -Headers $digestHeaders -ErrorAction Stop
-            $RemoteDigest = $resp.Headers['Docker-Content-Digest']
-            if ($RemoteDigest -is [array]) { $RemoteDigest = $RemoteDigest[0] }
-
-            # Get running digest for the baked-in image tag
-            $RunningDigest = $null
-            try {
-                $runningUri = "https://ghcr.io/v2/$imagePath/manifests/$ImageTag"
-                $runResp = Invoke-WebRequest -Uri $runningUri -Method HEAD -Headers $digestHeaders -ErrorAction Stop
-                $RunningDigest = $runResp.Headers['Docker-Content-Digest']
-                if ($RunningDigest -is [array]) { $RunningDigest = $RunningDigest[0] }
-            } catch {
-                Write-Information "Could not get running digest for tag $ImageTag"
-            }
-
-            $UpdateAvailable = $false
-            if ($RemoteDigest -and $RunningDigest -and $RemoteDigest -ne $RunningDigest) {
-                $UpdateAvailable = $true
-            }
-
-            # Update the settings row with results (preserve user settings)
-            $UpdateEntity = @{
-                PartitionKey    = 'Settings'
-                RowKey          = 'UpdateConfig'
-                AutoUpdate      = [string]($Settings.AutoUpdate ?? 'false')
-                CheckInterval   = [string]($Settings.CheckInterval ?? '0')
-                CheckTime       = [string]($Settings.CheckTime ?? '')
-                LastCheck       = [string][int64](([DateTimeOffset]::UtcNow).ToUnixTimeSeconds())
-                UpdateAvailable = [string]$UpdateAvailable
-                RunningDigest   = [string]($RunningDigest ?? '')
-                RemoteDigest    = [string]($RemoteDigest ?? '')
-            }
-            Add-CIPPAzDataTableEntity @SettingsTable -Entity $UpdateEntity -Force | Out-Null
-
-            if ($UpdateAvailable -and $Settings.AutoUpdate -eq 'true') {
-                Write-LogMessage -API 'ContainerUpdateCheck' -message "Auto-update: new container image detected (running: $RunningDigest, remote: $RemoteDigest). Restarting." -sev Info
-                try {
-                    Request-CIPPRestart -Reason 'Auto-update: new container image available'
-                } catch {
-                    Write-LogMessage -API 'ContainerUpdateCheck' -message 'Auto-restart requested but AppLifecycleBridge is not available' -sev Warning
-                }
-            } elseif ($UpdateAvailable) {
-                Write-LogMessage -API 'ContainerUpdateCheck' -message "Container update available (running: $RunningDigest, remote: $RemoteDigest)" -sev Info
-            } else {
-                Write-Information "Container is up to date. Digest: $RunningDigest"
+            } elseif ($Check.Status -eq 'NotGHCR') {
+                Write-Information "Container update check: skipped - image '$($Check.LinuxFxVersion)' is not hosted on GHCR"
             }
         } catch {
             $ErrorMessage = Get-CippException -Exception $_

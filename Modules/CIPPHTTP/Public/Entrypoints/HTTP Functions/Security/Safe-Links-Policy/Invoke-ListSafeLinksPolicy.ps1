@@ -24,6 +24,7 @@ Function Invoke-ListSafeLinksPolicy {
         $MatchedPolicies = [System.Collections.Generic.HashSet[string]]::new()
         $MatchedBuiltInRules = [System.Collections.Generic.HashSet[string]]::new()
         $Output = [System.Collections.Generic.List[PSCustomObject]]::new()
+        $BuiltInProtectionRow = $null
 
         # First pass: Process policies with their associated rules
         foreach ($policy in $Policies) {
@@ -71,8 +72,8 @@ Function Invoke-ListSafeLinksPolicy {
                 # Calculated properties
                 PolicyName = $policyName
                 RuleName = $associatedRule.Name
-                Priority = if ($matchingBuiltInRule) { $matchingBuiltInRule.Priority } else { $associatedRule.Priority }
-                State = if ($matchingBuiltInRule) { $matchingBuiltInRule.State } else { $associatedRule.State }
+                Priority = if ($matchingBuiltInRule) { $matchingBuiltInRule.Priority } elseif ($policy.IsBuiltInProtection -eq $true) { 'Lowest' } else { $associatedRule.Priority }
+                State = if ($matchingBuiltInRule) { $matchingBuiltInRule.State } elseif ($policy.IsBuiltInProtection -eq $true) { 'Enabled' } else { $associatedRule.State }
                 SentTo = $associatedRule.SentTo
                 SentToMemberOf = $associatedRule.SentToMemberOf
                 RecipientDomainIs = $associatedRule.RecipientDomainIs
@@ -80,11 +81,17 @@ Function Invoke-ListSafeLinksPolicy {
                 ExceptIfSentToMemberOf = $associatedRule.ExceptIfSentToMemberOf
                 ExceptIfRecipientDomainIs = $associatedRule.ExceptIfRecipientDomainIs
                 Description = $policy.AdminDisplayName
-                IsBuiltIn = ($matchingBuiltInRule -ne $null)
+                IsBuiltIn = ($null -ne $matchingBuiltInRule) -or $policy.IsBuiltInProtection -eq $true
                 IsValid = $policy.IsValid
-                ConfigurationStatus = if ($associatedRule) { "Complete" } else { "Policy Only (Missing Rule)" }
+                WhenCreated = $policy.WhenCreated
+                WhenChanged = $policy.WhenChanged
+                ConfigurationStatus = if ($associatedRule) { "Complete" } elseif ($policy.IsBuiltInProtection -eq $true) { "Built-In Protection" } else { "Policy Only (Missing Rule)" }
             }
-            $Output.Add($OutputItem)
+            if ($OutputItem.ConfigurationStatus -eq 'Built-In Protection') {
+                $BuiltInProtectionRow = $OutputItem
+            } else {
+                $Output.Add($OutputItem)
+            }
         }
 
         # Second pass: Add unmatched rules (orphaned rules without policies)
@@ -121,6 +128,9 @@ Function Invoke-ListSafeLinksPolicy {
                     ExceptIfRecipientDomainIs = $rule.ExceptIfRecipientDomainIs
                     Description = $rule.Comments
                     IsBuiltIn = $false
+                    IsValid = $rule.IsValid
+                    WhenCreated = $rule.WhenCreated
+                    WhenChanged = $rule.WhenChanged
                     ConfigurationStatus = "Rule Only (Missing Policy: $($rule.SafeLinksPolicy))"
                 }
                 $Output.Add($OutputItem)
@@ -162,6 +172,9 @@ Function Invoke-ListSafeLinksPolicy {
                         ExceptIfRecipientDomainIs = $builtInRule.ExceptIfRecipientDomainIs
                         Description = $builtInRule.Comments
                         IsBuiltIn = $true
+                        IsValid = $builtInRule.IsValid
+                        WhenCreated = $builtInRule.WhenCreated
+                        WhenChanged = $builtInRule.WhenChanged
                         ConfigurationStatus = "Built-In Rule Only (No Associated Policy)"
                     }
                     $Output.Add($OutputItem)
@@ -170,7 +183,10 @@ Function Invoke-ListSafeLinksPolicy {
         }
 
         # Sort output by ConfigurationStatus and Name for better organization
-        $SortedOutput = $Output.ToArray() | Sort-Object ConfigurationStatus, Name, RuleName
+        $SortedOutput = $(
+            $Output.ToArray() | Sort-Object ConfigurationStatus, Name, RuleName
+            if ($BuiltInProtectionRow) { $BuiltInProtectionRow }
+        )
 
         # Generate summary statistics
         $CompleteConfigs = ($SortedOutput | Where-Object { $_.ConfigurationStatus -eq "Complete" }).Count
@@ -188,7 +204,7 @@ Function Invoke-ListSafeLinksPolicy {
     catch {
         $ErrorMessage = Get-NormalizedError -Message $_.Exception.Message
         Write-LogMessage -headers $Headers -API $APIName -message "Error retrieving Safe Links policies: $ErrorMessage" -Sev 'Error'
-        $StatusCode = [HttpStatusCode]::Forbidden
+        $StatusCode = [HttpStatusCode]::InternalServerError
         $FinalOutput = $ErrorMessage
     }
 

@@ -18,8 +18,8 @@ function Invoke-ExecWebhookSubscriptions {
         'Delete' {
             $Webhook = Get-AzDataTableEntity @Table -Filter "RowKey eq '$SafeWebhookId'" -Property PartitionKey, RowKey
             if ($Webhook) {
-                Remove-CIPPGraphSubscription -TenantFilter $Webhook.PartitionKey -CIPPID $Webhook.RowKey
-                Remove-AzDataTableEntity -Force @Table -Entity $Webhook
+                Remove-CIPPGraphSubscription -TenantFilter $Webhook.PartitionKey -CIPPID $Webhook.RowKey -Headers $Request.Headers
+                Remove-CIPPAzDataTableEntity -Force @Table -Entity $Webhook
                 return ([HttpResponseContext]@{
                         StatusCode = [HttpStatusCode]::OK
                         Body       = @{ Results = "Deleted subscription $($Webhook.RowKey) for $($Webhook.PartitionKey)" }
@@ -36,6 +36,7 @@ function Invoke-ExecWebhookSubscriptions {
             if ($Webhook) {
                 $Unsubscribe = @{
                     TenantFilter = $Webhook.PartitionKey
+                    Headers      = $Request.Headers
                 }
                 if ($EventType -match 'Audit.(Exchange|AzureActiveDirectory)') {
                     $Unsubscribe.Type = 'AuditLog'
@@ -53,7 +54,7 @@ function Invoke-ExecWebhookSubscriptions {
                     return
                 }
                 Remove-CIPPGraphSubscription @Unsubscribe
-                Remove-AzDataTableEntity -Force @Table -Entity $Webhook
+                Remove-CIPPAzDataTableEntity -Force @Table -Entity $Webhook
                 return ([HttpResponseContext]@{
                         StatusCode = [HttpStatusCode]::OK
                         Body       = @{ Results = "Unsubscribed from $($Webhook.Resource) for $($Webhook.PartitionKey)" }
@@ -76,7 +77,7 @@ function Invoke-ExecWebhookSubscriptions {
                     # get row from table if exists and remove
                     $Webhook = Get-AzDataTableEntity @Table -Filter "WebhookNotificationUrl eq 'https://graph.microsoft.com/beta/subscriptions/$($_.id)'" -Property PartitionKey, RowKey, ETag
                     if ($Webhook) {
-                        $null = Remove-AzDataTableEntity -Force @Table -Entity $Webhook
+                        $null = Remove-CIPPAzDataTableEntity -Force @Table -Entity $Webhook
                     }
                 }
             }
@@ -86,7 +87,7 @@ function Invoke-ExecWebhookSubscriptions {
                 })
         }
         'Resubscribe' {
-            Write-Host "Resubscribing to $($Request.Query.WebhookID)"
+            Write-Information "Resubscribing to $($Request.Query.WebhookID)"
             $Row = Get-AzDataTableEntity @Table -Filter "RowKey eq '$SafeWebhookId'"
             if ($Row) {
                 $NewSubParams = @{
@@ -102,9 +103,9 @@ function Invoke-ExecWebhookSubscriptions {
                 }
                 try {
                     $NewSub = New-CIPPGraphSubscription @NewSubParams
-                    Write-Host ($NewSub | ConvertTo-Json -Depth 5 -Compress)
+                    Write-Information ($NewSub | ConvertTo-Json -Depth 5 -Compress)
                 } catch {
-                    Write-Host $_.Exception.Message
+                    Write-Information $_.Exception.Message
                 }
                 return ([HttpResponseContext]@{
                         StatusCode = [HttpStatusCode]::OK

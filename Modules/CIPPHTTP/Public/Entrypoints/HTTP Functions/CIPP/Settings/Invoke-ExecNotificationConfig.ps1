@@ -7,6 +7,17 @@ Function Invoke-ExecNotificationConfig {
     #>
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
+
+    $APIName = $Request.Params.CIPPEndpoint
+    $Headers = $Request.Headers
+
+    if (@(Test-CIPPAccess -Request $Request -TenantList) -notcontains 'AllTenants') {
+        return ([HttpResponseContext]@{
+                StatusCode = [HttpStatusCode]::Forbidden
+                Body       = [pscustomobject]@{ 'Results' = 'Changing notification settings requires access to all tenants.' }
+            })
+    }
+
     $sev = ([pscustomobject]$Request.body.Severity).value -join (',')
     $config = @{
         email                  = $Request.body.email
@@ -25,10 +36,15 @@ Function Invoke-ExecNotificationConfig {
         sev                    = $sev
     }
     $Results = Set-cippNotificationConfig @Config
+    if ($Results -like 'Failed*') {
+        Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Results -Sev 'Error'
+    } else {
+        Write-LogMessage -headers $Headers -API $APIName -tenant 'Global' -message $Results -Sev 'Info'
+    }
     $body = [pscustomobject]@{'Results' = $Results }
 
     return ([HttpResponseContext]@{
-            StatusCode = [HttpStatusCode]::OK
+            StatusCode = if ($Results -like 'Failed*The webhook address changed*') { [HttpStatusCode]::BadRequest } else { [HttpStatusCode]::OK }
             Body       = $body
         })
 

@@ -6,10 +6,10 @@ function Set-SherwebMapping {
         $Request
     )
     Get-CIPPAzDataTableEntity @CIPPMapping -Filter "PartitionKey eq 'SherwebMapping'" | ForEach-Object {
-        Remove-AzDataTableEntity -Force @CIPPMapping -Entity $_
+        Remove-CIPPAzDataTableEntity -Force @CIPPMapping -Entity $_
     }
     foreach ($Mapping in $Request.Body) {
-        Write-Host "Adding mapping for $($mapping.IntegrationId)"
+        Write-Information "Adding mapping for $($mapping.IntegrationId)"
         $AddObject = @{
             PartitionKey    = 'SherwebMapping'
             RowKey          = "$($mapping.TenantId)"
